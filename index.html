@@ -7,6 +7,24 @@
 <p id="driveFolder" class="muted"></p>
 <p id="driveStatus" role="status" aria-live="polite"></p>
 <button type="button" id="driveConnect" disabled>Connect Google Drive</button>
+<details id="driveSetup" hidden>
+<summary>Google Drive setup</summary>
+<ol>
+<li>In one Google Cloud project, enable the Google Drive API and Google Picker API. If your OAuth app is in Testing, add your Google account as a test user.</li>
+<li>Create a Web application OAuth client. Add <code id="driveOrigin"></code> as an Authorized JavaScript origin.</li>
+<li>Create a browser API key. Restrict it to the Google Picker and Drive APIs and allow this website and <code>https://docs.google.com/*</code> in its website restrictions.</li>
+</ol>
+<p><a href="https://developers.google.com/workspace/drive/picker/guides/web-picker" target="_blank" rel="noopener">Google Cloud setup instructions</a></p>
+<form id="driveSetupForm" autocomplete="off">
+<div class="grid">
+<label>OAuth web client ID<input name="clientId" required spellcheck="false" autocapitalize="none"></label>
+<label>Browser API key<input name="apiKey" required spellcheck="false" autocapitalize="none"></label>
+<label>Google Cloud project number<input name="appId" required inputmode="numeric"></label>
+</div>
+<p class="muted">Use the three values from the same project. Keep the OAuth client secret private. These settings are saved in this browser.</p>
+<button type="submit" class="secondary">Save Drive settings</button>
+</form>
+</details>
 <button type="button" id="driveChooseFolder" class="secondary" disabled>Choose Inspection reports Folder</button>
 <button type="button" id="driveRetry" class="secondary" disabled>Retry Uploads</button>
 <button type="button" id="driveLoad" class="secondary" disabled>Load Saved Reports from Drive</button>
@@ -824,7 +842,8 @@ GOOGLE DRIVE CONNECTION SETUP (required before automatic uploads can start)
    HTTPS origin (scheme and hostname, without the repository path).
 4. Create a browser API key for Google Picker. Restrict it to the app's website
    and the Google Picker API, following Google's current Picker documentation.
-5. Fill the three PUBLIC browser configuration values below from that project:
+5. Enter the three public browser configuration values in the app, or embed
+   them below before publishing:
    clientId = OAuth Web client ID, apiKey = restricted Picker browser API key,
    appId = exact Google Cloud project NUMBER. Never insert a client secret.
 6. Publish this complete index.html at the app's existing URL. Connect Google
@@ -840,7 +859,7 @@ Official setup references:
 https://developers.google.com/identity/oauth2/web/guides/use-token-model
 https://developers.google.com/workspace/drive/picker/guides/web-picker-sample
 */
-const DRIVE_SETUP = Object.freeze({
+const EMBEDDED_DRIVE_SETUP = Object.freeze({
   clientId: '',
   apiKey: '',
   appId: ''
@@ -849,6 +868,17 @@ const DC = DoorProDrive;
 const driveOutbox = new DC.Outbox(window.indexedDB);
 const driveCache = new Map();
 const DRIVE_SETTINGS_KEY = 'doorpro-drive-settings-v1';
+const DRIVE_CONFIG_KEY = 'doorpro-drive-config-v1';
+const hasEmbeddedDriveSetup = hasDriveSetup(EMBEDDED_DRIVE_SETUP);
+const driveSetupPanel = document.getElementById('driveSetup');
+const driveSetupForm = document.getElementById('driveSetupForm');
+const driveOriginSupported = location.protocol === 'https:' ||
+  (location.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname));
+let driveConfig = hasEmbeddedDriveSetup ? EMBEDDED_DRIVE_SETUP : readObject(DRIVE_CONFIG_KEY, {});
+function hasDriveSetup(config) {
+  return /^[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(config.clientId || '') &&
+    /^AIza[A-Za-z0-9_-]{35}$/.test(config.apiKey || '') && /^\d+$/.test(config.appId || '');
+}
 const JOB_DEFAULTS_KEY = 'doorpro-job-defaults-v1';
 let driveSettings = readObject(DRIVE_SETTINGS_KEY, {accounts: {}, accountId: ''});
 let jobDefaults = readObject(JOB_DEFAULTS_KEY, {customer: '', facility: '', jobs: {}});
@@ -856,6 +886,7 @@ let storedDBText = localStorage.getItem(KEY);
 let driveToken = '', driveTokenExpires = 0, driveUser = null, driveAuthClient = null;
 let driveReady = false, drivePreparing = true, driveSaving = false, driveAuthLoading = false, driveRetryTimer = null;
 let driveStatusMessage = '', editingSourceRevision = null, driveTransition = false;
+let driveSignInPending = false;
 function readObject(key, fallback) { try { return JSON.parse(localStorage.getItem(key)) || fallback; } catch (_) { return fallback; } }
 function writeSettings() { localStorage.setItem(DRIVE_SETTINGS_KEY, JSON.stringify(driveSettings)); }
 function saveJobDefaults() { try { localStorage.setItem(JOB_DEFAULTS_KEY, JSON.stringify(jobDefaults)); } catch (_) {} }
@@ -1126,13 +1157,16 @@ async function runDriveUploads() {
   refreshDriveStatus();
 }
 function refreshDriveStatus() {
-  const configured = !!(DRIVE_SETUP.clientId && DRIVE_SETUP.apiKey && DRIVE_SETUP.appId);
+  const configured = hasDriveSetup(driveConfig);
   const pending = db.doors.reduce((total, d) => total + [...(d.inspections || []), ...(d.notes || [])].filter(i => i.localRevision).length, 0);
   const target = currentCloudTarget();
   let message;
   if (drivePreparing) message = 'Preparing safe local report storage…';
+  else if (!driveOriginSupported) message = 'Open the published HTTPS app to connect Google Drive. You can still save reports on this device.';
   else if (driveStatusMessage) message = driveStatusMessage;
-  else if (!configured) message = 'Google Drive needs its one-time app connection setup. Reports are saved on this device until setup is complete.';
+  else if (!configured) message = 'Select Set Up Google Drive to enter your Google Cloud settings. Reports are saved on this device until you connect.';
+  else if (driveAuthLoading) message = 'Loading Google connection tools…';
+  else if (!driveAuthClient) message = 'Select Retry Google Connection to load Google sign-in.';
   else if (!accessToken()) message = pending + ' report(s) saved locally. Connect Google Drive to upload.';
   else if (!target) message = 'Connected. Choose your Inspection reports folder before uploads can start.';
   else message = driveStatusMessage || (pending ? pending + ' report(s) waiting to upload.' : 'Reports are saved in Google Drive after upload verification.');
@@ -1144,10 +1178,16 @@ function refreshDriveStatus() {
   const account = driveUser && driveSettings.accounts[driveUser.permissionId];
   document.getElementById('driveFolder').textContent = account?.rootName ? 'Folder: ' + account.rootName + ' / Company / Location' : 'Choose Inspection reports / Company / Location';
   const connect = document.getElementById('driveConnect');
-  connect.disabled = !configured || driveAuthLoading || !driveAuthClient || drivePreparing;
-  connect.textContent = accessToken() ? 'Reconnect / Change Google Account' : 'Connect Google Drive';
-  for (const id of ['driveChooseFolder', 'driveRetry', 'driveLoad']) document.getElementById(id).disabled = !accessToken() || drivePreparing;
-  document.getElementById('driveDisconnect').hidden = !accessToken();
+  connect.disabled = !driveOriginSupported || driveAuthLoading || driveSignInPending || drivePreparing;
+  connect.textContent = 'Connect Google Drive';
+  if (!configured) connect.textContent = 'Set Up Google Drive';
+  else if (driveAuthLoading) connect.textContent = 'Loading Google Sign-In…';
+  else if (!driveAuthClient) connect.textContent = 'Retry Google Connection';
+  else if (accessToken()) connect.textContent = 'Reconnect / Change Google Account';
+  driveSetupPanel.hidden = hasEmbeddedDriveSetup || !driveOriginSupported || !!accessToken();
+  driveSetupForm.querySelector('button').disabled = connect.disabled;
+  for (const id of ['driveChooseFolder', 'driveRetry', 'driveLoad']) document.getElementById(id).disabled = !accessToken() || drivePreparing || driveSignInPending;
+  document.getElementById('driveDisconnect').hidden = !accessToken() || driveSignInPending;
   document.getElementById('saveInspection').disabled = drivePreparing || photoBusy || driveTransition || driveSaving;
 }
 function loadExternalScript(url) {
@@ -1161,31 +1201,57 @@ function loadExternalScript(url) {
   });
 }
 async function initializeGoogle() {
-  if (!DRIVE_SETUP.clientId || !DRIVE_SETUP.apiKey || !DRIVE_SETUP.appId) return;
+  if (!driveOriginSupported || !hasDriveSetup(driveConfig) || driveAuthLoading || driveAuthClient) return;
   driveAuthLoading = true;
+  driveStatusMessage = '';
+  refreshDriveStatus();
   try {
-    await loadExternalScript('https://accounts.google.com/gsi/client');
-    await loadExternalScript('https://apis.google.com/js/api.js');
-    await new Promise((resolve, reject) => gapi.load('picker', {callback: resolve, onerror: () => reject(Error('Google folder selector could not load.')),
+    if (!window.google?.accounts?.oauth2) await loadExternalScript('https://accounts.google.com/gsi/client');
+    if (!window.gapi?.load) await loadExternalScript('https://apis.google.com/js/api.js');
+    if (!window.google?.picker?.PickerBuilder) await new Promise((resolve, reject) => gapi.load('picker', {callback: resolve, onerror: () => reject(Error('Google folder selector could not load.')),
       timeout: 30000, ontimeout: () => reject(Error('Google folder selector timed out.'))}));
     driveAuthClient = google.accounts.oauth2.initTokenClient({
-      client_id: DRIVE_SETUP.clientId, scope: 'https://www.googleapis.com/auth/drive.file',
-      callback: response => { finishGoogleConnection(response).catch(error => { driveToken = ''; driveStatusMessage = error.message; refreshDriveStatus(); }); },
-      error_callback: () => { driveToken = ''; driveStatusMessage = 'Google sign-in was not completed. Local reports are still saved.'; refreshDriveStatus(); }
+      client_id: driveConfig.clientId, scope: 'https://www.googleapis.com/auth/drive.file',
+      callback: async response => {
+        try {
+          await finishGoogleConnection(response);
+        } catch (error) {
+          driveToken = '';
+          driveStatusMessage = error.message;
+        } finally {
+          driveSignInPending = false;
+          refreshDriveStatus();
+        }
+      },
+      error_callback: error => {
+        driveSignInPending = false;
+        driveStatusMessage = error.type === 'popup_failed_to_open'
+          ? 'Allow pop-ups for this site and select Connect Google Drive again.'
+          : 'Google sign-in was closed or interrupted. Select Connect Google Drive to retry.';
+        refreshDriveStatus();
+      }
     });
   } catch (error) { driveStatusMessage = error.message; }
   finally { driveAuthLoading = false; refreshDriveStatus(); }
 }
 async function finishGoogleConnection(response) {
-  if (response.error || !response.access_token) throw Error('Google Drive was not connected. Local reports are still saved.');
+  if (response.error || !response.access_token) {
+    const reason = response.error ? ' (' + response.error + ')' : '';
+    throw Error('Google Drive sign-in failed' + reason + '. Check your Google Cloud setup and try again.');
+  }
   if (!google.accounts.oauth2.hasGrantedAllScopes(response, 'https://www.googleapis.com/auth/drive.file')) throw Error('Google Drive file access was not granted.');
-  driveToken = response.access_token; driveTokenExpires = Date.now() + Number(response.expires_in || 3600) * 1000;
-  const about = await driveClient.json('about?fields=user(permissionId,emailAddress,displayName)');
+  driveToken = '';
+  const accountClient = new DC.DriveClient({
+    fetch: (url, options) => fetch(url, options), getToken: () => response.access_token
+  });
+  const about = await accountClient.json('about?fields=user(permissionId,emailAddress,displayName)');
   if (!about.user?.permissionId) throw Error('The Google account could not be identified.');
   driveUser = about.user;
   driveSettings.accounts ||= {};
   driveSettings.accounts[driveUser.permissionId] ||= {};
   driveSettings.accountId = driveUser.permissionId; writeSettings();
+  driveToken = response.access_token;
+  driveTokenExpires = Date.now() + Number(response.expires_in || 3600) * 1000;
   driveStatusMessage = '';
   refreshDriveStatus(); scheduleDriveUpload(0);
 }
@@ -1193,7 +1259,7 @@ function chooseDriveFolder() {
   if (!accessToken()) { driveStatusMessage = 'Connect Google Drive first.'; refreshDriveStatus(); return; }
   if (driveUploader.running || preparingDoorUpdates) { driveStatusMessage = 'Wait for the current upload before changing folders.'; refreshDriveStatus(); return; }
   const view = new google.picker.DocsView(google.picker.ViewId.FOLDERS).setIncludeFolders(true).setSelectFolderEnabled(true);
-  const picker = new google.picker.PickerBuilder().setAppId(DRIVE_SETUP.appId).setDeveloperKey(DRIVE_SETUP.apiKey)
+  const picker = new google.picker.PickerBuilder().setAppId(driveConfig.appId).setDeveloperKey(driveConfig.apiKey)
     .setOAuthToken(accessToken()).setOrigin(location.origin).addView(view).setTitle('Choose your Inspection reports folder')
     .setCallback(data => {
       if (data.action !== google.picker.Action.PICKED) return;
@@ -1300,10 +1366,55 @@ async function loadReportsFromDrive() {
 document.getElementById('inspectionForm').onsubmit = cloudSaveInspection;
 document.getElementById('backup').onclick = exportFullBackup;
 document.getElementById('restoreFile').onchange = restoreFullBackup;
+document.getElementById('driveOrigin').textContent = driveOriginSupported ? location.origin : '';
+for (const field of ['clientId', 'apiKey', 'appId']) driveSetupForm.elements[field].value = driveConfig[field] || '';
+driveSetupForm.onsubmit = event => {
+  event.preventDefault();
+  if (hasEmbeddedDriveSetup || !driveOriginSupported || driveAuthLoading || driveSignInPending ||
+      drivePreparing || accessToken()) return;
+  const config = Object.fromEntries(['clientId', 'apiKey', 'appId'].map(field =>
+    [field, driveSetupForm.elements[field].value.trim()]));
+  if (!hasDriveSetup(config)) {
+    driveStatusMessage = 'Check the OAuth web client ID, browser API key, and numeric project number.';
+    refreshDriveStatus();
+    return;
+  }
+  try {
+    localStorage.setItem(DRIVE_CONFIG_KEY, JSON.stringify(config));
+  } catch (_) {
+    driveStatusMessage = 'This browser could not save the Drive settings. Free some website storage or use a regular browser window, then try again.';
+    refreshDriveStatus();
+    return;
+  }
+  driveConfig = config;
+  driveAuthClient = null;
+  driveSetupPanel.open = false;
+  initializeGoogle();
+};
 document.getElementById('driveConnect').onclick = () => {
-  if (driveUploader.running || preparingDoorUpdates) { driveStatusMessage = 'Wait for current uploads before changing accounts.'; refreshDriveStatus(); return; }
+  if (driveUploader.running || preparingDoorUpdates) {
+    driveStatusMessage = 'Wait for current uploads before changing accounts.';
+    refreshDriveStatus();
+    return;
+  }
+  if (!hasDriveSetup(driveConfig)) {
+    driveSetupPanel.open = true;
+    driveSetupForm.elements.clientId.focus();
+    return;
+  }
+  if (!driveAuthClient) {
+    initializeGoogle();
+    return;
+  }
   driveStatusMessage = 'Complete Google sign-in to connect your reports folder.';
-  driveAuthClient?.requestAccessToken({prompt: driveUser ? '' : 'select_account'}); refreshDriveStatus();
+  driveSignInPending = true;
+  try {
+    driveAuthClient.requestAccessToken({prompt: 'select_account'});
+  } catch (_) {
+    driveSignInPending = false;
+    driveStatusMessage = 'Google sign-in could not open. Allow pop-ups for this site and try again.';
+  }
+  refreshDriveStatus();
 };
 document.getElementById('driveChooseFolder').onclick = chooseDriveFolder;
 document.getElementById('driveRetry').onclick = () => { driveStatusMessage = ''; scheduleDriveUpload(0); };
